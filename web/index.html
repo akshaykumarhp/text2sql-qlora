@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Text-to-SQL, fine-tuned 1.5B model running in your browser</title>
+<style>
+  :root { --ink:#0b0b0b; --ink2:#52514e; --muted:#898781; --line:#e1e0d9; --bg:#fcfcfb; --card:#fff; --accent:#2a78d6; --bad:#d03b3b; }
+  @media (prefers-color-scheme: dark) { :root { --ink:#f0efec; --ink2:#c3c2b7; --line:#2c2c2a; --bg:#1a1a19; --card:#232322; --accent:#3987e5; --bad:#e66767; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  p.lede { color: var(--ink2); margin: 0 0 20px; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; margin-bottom: 24px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+  .stat b { display:block; font-size:20px; }
+  .stat span { color:var(--muted); font-size:13px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px; margin-bottom:16px; }
+  label { display:block; font-size:13px; color:var(--ink2); margin-bottom:4px; }
+  select, input { width:100%; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px 10px; }
+  .row { display:grid; grid-template-columns: 1fr 2fr; gap:12px; margin-bottom:12px; }
+  @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
+  button { font:inherit; font-weight:600; color:#fff; background:var(--accent); border:0; border-radius:6px; padding:10px 16px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  progress { width:100%; height:8px; margin-top:10px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; white-space:pre-wrap; margin:8px 0 0; font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .status { color:var(--ink2); font-size:14px; margin-top:8px; min-height:1.5em; }
+  .status.err { color:var(--bad); }
+  table { border-collapse:collapse; width:100%; margin-top:8px; font-size:14px; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--ink2); font-weight:600; }
+  .tablewrap { max-height: 360px; overflow:auto; }
+  details summary { cursor:pointer; color:var(--ink2); }
+  footer { color:var(--muted); font-size:13px; margin-top:24px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Text-to-SQL with a fine-tuned 1.5B model</h1>
+  <p class="lede">Qwen2.5-Coder-1.5B, fine-tuned with QLoRA on Spider and quantized to 4-bit, running <b>entirely in your browser</b>
+    (llama.cpp → WebAssembly). The databases are from Spider's dev split, which the model <b>never saw in training</b>.</p>
+
+  <div class="stats">
+    <div class="stat"><b>58.8% → 73.9%</b><span>execution accuracy, Spider test (base → fine-tuned)</span></div>
+    <div class="stat"><b>986 MB</b><span>4-bit GGUF, no accuracy lost vs full precision</span></div>
+    <div class="stat"><b>$0</b><span>trained on a free Kaggle T4, hosted as a static page</span></div>
+  </div>
+
+  <section id="load">
+    <button id="loadBtn">Load the model (≈1 GB, cached after first visit)</button>
+    <progress id="prog" value="0" max="100" hidden></progress>
+    <div class="status" id="loadStatus"></div>
+  </section>
+
+  <section>
+    <div class="row">
+      <div><label for="db">Database</label><select id="db"></select></div>
+      <div><label for="example">Try an example question</label><select id="example"></select></div>
+    </div>
+    <label for="q">Question</label>
+    <input id="q" placeholder="e.g. How many singers are older than 30?">
+    <div style="margin-top:12px"><button id="go" disabled>Generate SQL and run it</button></div>
+    <div class="status" id="status">Load the model first.</div>
+    <div id="sqlBox" hidden><label>Generated SQL</label><pre id="sql"></pre></div>
+    <div class="tablewrap" id="result"></div>
+    <details style="margin-top:12px"><summary>Database schema (this is exactly what the model sees)</summary><pre id="schema"></pre></details>
+  </section>
+
+  <footer>
+    Model: <a href="https://huggingface.co/akshaykumarhp/qwen2.5-coder-1.5b-text2sql-gguf">GGUF</a> ·
+    <a href="https://huggingface.co/akshaykumarhp/qwen2.5-coder-1.5b-text2sql-lora">LoRA adapter</a>.
+    Databases: Spider (Yu et al., 2018, CC BY-SA 4.0). Runtime: wllama, sql.js. Answers can be wrong: the SQL is shown so you can check it.
+  </footer>
+</main>
+
+<script type="module">
+import { Wllama } from "./vendor/wllama/index.js";
+
+const $ = (id) => document.getElementById(id);
+const DATA = await (await fetch("data.json")).json();   // {system, dbs: {name: {schema, examples}}}
+const SQL_TIMEOUT_MS = 10000;
+
+// --- SQLite in a worker, so a runaway query can be killed (terminate + reopen) ---
+let worker, msgId = 0, currentDb = null;
+function sqlCall(msg, timeout = SQL_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const id = ++msgId;
+    const timer = setTimeout(() => { worker.terminate(); worker = null; reject(new Error(`query took over ${timeout / 1000}s and was stopped`)); }, timeout);
+    worker.onmessage = (e) => { if (e.data.id !== id) return; clearTimeout(timer); e.data.error ? reject(new Error(e.data.error)) : resolve(e.data); };
+    worker.postMessage({ ...msg, id });
+  });
+}
+async function openDb(name) {
+  worker = worker || new Worker("vendor/sqljs/worker.sql-wasm.js");
+  const buf = new Uint8Array(await (await fetch(`dbs/${name}.sqlite`)).arrayBuffer());
+  await sqlCall({ action: "open", buffer: buf }, 30000);
+  currentDb = name;
+}
+
+// --- Prompt: identical to training (data.py messages() + Qwen chat template) ---
+const prompt = (schema, q) =>
+  `<|im_start|>system\n${DATA.system}<|im_end|>\n<|im_start|>user\nSchema:\n${schema}\n\nQuestion: ${q}<|im_end|>\n<|im_start|>assistant\n`;
+// Same as eval.py clean(): drop ```sql fences and anything after the first ';'
+function clean(text) {
+  const m = text.match(/```(?:sql)?\s*([\s\S]*?)```/i);
+  return (m ? m[1] : text).trim().split(";")[0].trim();
+}
+
+// --- UI wiring ---
+const names = Object.keys(DATA.dbs).sort();
+$("db").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+$("db").value = "concert_singer";
+function showDb() {
+  const d = DATA.dbs[$("db").value];
+  $("example").innerHTML = `<option value="">—</option>` + d.examples.map((q) => `<option>${q.replace(/</g, "&lt;")}</option>`).join("");
+  $("schema").textContent = d.schema;
+}
+showDb();
+$("db").onchange = () => { showDb(); $("q").value = ""; };
+$("example").onchange = () => { if ($("example").value) $("q").value = $("example").value; };
+
+const wllama = new Wllama({ default: new URL("vendor/wllama/wasm/wllama.wasm", location.href).href });
+$("loadBtn").onclick = async () => {
+  $("loadBtn").disabled = true; $("prog").hidden = false;
+  $("loadStatus").textContent = "Downloading model…";
+  try {
+    await wllama.loadModelFromHF(
+      { repo: "akshaykumarhp/qwen2.5-coder-1.5b-text2sql-gguf", file: "text2sql-q4_k_m.gguf" },
+      { n_ctx: 4096, progressCallback: ({ loaded, total }) => { $("prog").value = Math.round(100 * loaded / total); } });
+    $("prog").hidden = true; $("loadBtn").hidden = true;
+    $("loadStatus").textContent = `Model ready (${wllama.isMultithread() ? "multi-threaded" : "single-threaded, slower"}).`;
+    $("go").disabled = false; $("status").textContent = "Pick an example or type a question.";
+  } catch (e) {
+    $("loadStatus").textContent = "Could not load the model: " + e.message; $("loadStatus").className = "status err";
+    $("loadBtn").disabled = false;
+  }
+};
+
+function renderTable({ columns, values }) {
+  const esc = (v) => String(v ?? "NULL").replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  return `<table><thead><tr>${columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
+    values.slice(0, 100).map((r) => `<tr>${r.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
+}
+
+async function ask() {
+  const q = $("q").value.trim(), db = $("db").value;
+  if (!q) return;
+  $("go").disabled = true; $("result").innerHTML = ""; $("sqlBox").hidden = true;
+  $("status").className = "status"; $("status").textContent = "Writing SQL…";
+  try {
+    const t0 = performance.now();
+    const out = await wllama.createCompletion({ prompt: prompt(DATA.dbs[db].schema, q), max_tokens: 256, temperature: 0, stop: ["<|im_end|>"] });
+    const sql = clean(out.choices[0].text), secs = ((performance.now() - t0) / 1000).toFixed(1);
+    $("sql").textContent = sql; $("sqlBox").hidden = false;
+    if (currentDb !== db || !worker) await openDb(db);
+    try {
+      const res = (await sqlCall({ action: "exec", sql })).results;
+      const r = res.length ? res[res.length - 1] : { columns: [], values: [] };
+      $("result").innerHTML = r.columns.length ? renderTable(r) : "";
+      $("status").textContent = `Generated in ${secs}s · ${r.values.length} row(s)` + (r.values.length > 100 ? " · showing first 100" : "");
+    } catch (e) {
+      if (!worker) currentDb = null;
+      $("status").className = "status err"; $("status").textContent = `Generated in ${secs}s, but the SQL failed to run: ${e.message}`;
+    }
+  } catch (e) {
+    $("status").className = "status err"; $("status").textContent = "Generation failed: " + e.message;
+  } finally {
+    $("go").disabled = false;
+  }
+}
+$("go").onclick = ask;
+$("q").onkeydown = (e) => { if (e.key === "Enter" && !$("go").disabled) ask(); };
+</script>
+</body>
+</html>

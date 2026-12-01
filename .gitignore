@@ -1,0 +1,7 @@
+spider_data/
+data/
+preds/
+__pycache__/
+.venv/
+.claude/
+PLAN.md

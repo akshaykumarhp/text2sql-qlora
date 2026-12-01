@@ -1,0 +1,30 @@
+{
+ "base_zeroshot_test": {
+  "n": 2147,
+  "counts": {
+   "Aggregation / grouping": 29,
+   "Same shape, wrong values or columns": 123,
+   "Invented / wrong column": 379,
+   "Nesting / set operation": 119,
+   "Invented / wrong table": 27,
+   "Ordering / LIMIT / DISTINCT": 29,
+   "Wrong joins": 154,
+   "Other SQL error": 12,
+   "Wrong SELECT columns": 12
+  }
+ },
+ "ft_r16_nall_test": {
+  "n": 2147,
+  "counts": {
+   "Same shape, wrong values or columns": 135,
+   "Invented / wrong column": 149,
+   "Other SQL error": 21,
+   "Wrong joins": 114,
+   "Invented / wrong table": 31,
+   "Ordering / LIMIT / DISTINCT": 45,
+   "Nesting / set operation": 57,
+   "Aggregation / grouping": 33,
+   "Wrong SELECT columns": 16
+  }
+ }
+}
